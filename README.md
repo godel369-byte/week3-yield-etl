@@ -68,3 +68,50 @@ python etl_pipeline.py
 | LITHO-02 | Litho | Nikon | 96.95 |
 | LITHO-01 | Litho | Nikon | 97.10 |
 | DEP-02 | Deposition | TEL | 97.13 |
+
+
+## 第二階段：LLM 自動良率診斷報告
+
+讀取 ETL 產出的 `yield_warehouse.db`，交給 Google Gemini 撰寫良率異常診斷報告，並以 FastAPI 提供給程式與人員使用。
+
+### 檔案
+
+- `llm_report.py`：單次執行版，在終端機印出原始資料與 AI 報告，方便人工核對。
+- `report_api.py`：API 版，提供兩個網址：
+  - `GET /report`：回傳 JSON（`model`、`report`），給其他程式或系統串接。
+  - `GET /report/view`：回傳 HTML 網頁，給工程師直接閱讀。
+
+### 設定 API 金鑰
+
+1. 到 Google AI Studio 申請 Gemini API 金鑰。
+2. 在本資料夾建立 `.env`，內容一行：
+
+```text
+GEMINI_API_KEY=你的金鑰
+```
+
+`.env` 已列在 `.gitignore`，不會上傳到 GitHub；程式以 `python-dotenv` 載入、`os.getenv()` 讀取，金鑰不寫死在程式碼中。
+
+### 執行
+
+```bash
+python -m uvicorn report_api:app --reload
+```
+
+開啟 `http://127.0.0.1:8000/report/view` 查看報告。若 `server.py` 正在使用 8000 埠，可改用 `--port 8001`。
+
+### 設計重點
+
+- 數字由程式計算，文字由 AI 撰寫：實測發現 LLM 會把 PARTICLE 6 筆誤寫成 7 筆，且每次執行說法不同。因此改由 pandas 先算好缺陷筆數（`value_counts()`）與良率範圍，寫進提示詞，並規定 AI 只能引用這些數字。
+- `temperature=0`：降低每次生成的隨機變化，讓報告較穩定。
+- 輸出格式控制：提示詞要求純文字、不使用 Markdown 符號，避免終端機與網頁出現多餘符號。
+- 人工核對：`llm_report.py` 會同時印出原始資料表，逐項比對 AI 報告中的機台、筆數與良率。
+
+### 實測結果
+
+修正後，報告正確指出 LITHO-03 平均良率 94.57%、10 筆異常全部來自此機台、缺陷為 PARTICLE 6 筆、OPEN 2 筆、SCRATCH 2 筆，異常良率範圍 82.51% 至 87.9%。
+
+### 已知限制
+
+- 「可能原因」為 LLM 依一般半導體知識推測，資料中並無根因欄位，需由製程工程師判斷。
+- 每次開啟網頁都會呼叫一次 Gemini API，會消耗免費額度。

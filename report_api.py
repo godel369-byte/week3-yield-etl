@@ -1,49 +1,98 @@
-# 匯入 os，用來讀取環境變數
 import os
-# 匯入 sqlite3，用來連 SQLite 資料庫
 import sqlite3
-# 匯入 pandas，用來把查詢結果變成表格
+import time
+from datetime import date
 import pandas as pd
-# 從 python-dotenv 匯入 load_dotenv，把 .env 載進來
 from dotenv import load_dotenv
-# 從 Google 的套件匯入 genai，呼叫 Gemini 用
 from google import genai
-# 新增：從 genai 匯入 types，用來設定生成參數（例如 temperature）
 from google.genai import types
-# 從 fastapi 匯入 FastAPI 類別，用來建立 API 伺服器
 from fastapi import FastAPI
-# 從 fastapi 匯入 HTMLResponse，用來回傳網頁而不是 JSON
 from fastapi.responses import HTMLResponse
 
-# 讀取 .env 檔案
 load_dotenv()
-# 從環境變數取出 Gemini 的 API 金鑰
 API_KEY = os.getenv("GEMINI_API_KEY")
-# 設定要用的模型名稱
 MODEL_NAME = "gemini-3.5-flash-lite"
-# 建立 Gemini 客戶端物件
 client = genai.Client(api_key=API_KEY)
-# 建立 FastAPI 伺服器物件
 app = FastAPI()
 
+conn = sqlite3.connect("yield_warehouse.db")
+conn.execute("CREATE TABLE IF NOT EXISTS daily_reports (report_date TEXT PRIMARY KEY, report TEXT)")
+conn.commit()
+conn.close()
 
-# 定義函式：從資料庫撈最新資料，組成要問 AI 的提示詞
-def build_prompt():
-    # 連到分析資料庫
+
+@app.get("/report")
+def get_report():
+    return {"model": MODEL_NAME, "report": get_daily_report()}
+
+
+@app.get("/report/view", response_class=HTMLResponse)
+def view_report():
+    report_html = get_daily_report().replace("\n", "<br>")
+    return f"""<html>
+<head><meta charset="utf-8"><title>良率異常診斷報告</title></head>
+<body style="font-family: sans-serif; max-width: 800px; margin: 40px auto; line-height: 1.8;">
+<h1>半導體良率異常診斷報告</h1>
+<p>模型：{MODEL_NAME}</p>
+<p>{report_html}</p>
+</body>
+</html>"""
+
+
+def get_daily_report():
+    today = date.today().isoformat()
     conn = sqlite3.connect("yield_warehouse.db")
-    # 撈出機台良率彙總表
-    summary = pd.read_sql("SELECT * FROM equipment_summary", conn)
-    # 撈出良率低於 95% 的異常紀錄
-    anomalies = pd.read_sql("SELECT * FROM yield_anomalies", conn)
-    # 關閉資料庫連線
+    row = conn.execute("SELECT report FROM daily_reports WHERE report_date = ?", (today,)).fetchone()
+    if row is not None:
+        result = row[0]
+    else:
+        report = generate_with_retry()
+        if report is not None:
+            conn.execute("INSERT INTO daily_reports VALUES (?, ?)", (today, report))
+            conn.commit()
+            result = report
+        else:
+            old = conn.execute("SELECT report_date, report FROM daily_reports ORDER BY report_date DESC LIMIT 1").fetchone()
+            if old is None:
+                result = "目前沒有可用的報告，AI 服務暫時無法連線，請稍後再試。"
+            else:
+                result = f"注意：今日報告產生失敗，以下是 {old[0]} 的報告。\n{old[1]}"
     conn.close()
-    # 新增：用 pandas 算出每種缺陷代碼各有幾筆（程式算，保證正確）
+    return result
+
+
+def generate_with_retry():
+    wait = 1
+    for attempt in range(1, 4):
+        try:
+            return generate_report()
+        except Exception as error:
+            print(f"第 {attempt} 次呼叫 Gemini 失敗：{error}")
+            if attempt < 3:
+                time.sleep(wait)
+                wait = wait * 2
+    return None
+
+
+def generate_report():
+    print("正在呼叫 Gemini...")
+    prompt = build_prompt()
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0),
+    )
+    return response.text
+
+
+def build_prompt():
+    conn = sqlite3.connect("yield_warehouse.db")
+    summary = pd.read_sql("SELECT * FROM equipment_summary", conn)
+    anomalies = pd.read_sql("SELECT * FROM yield_anomalies", conn)
+    conn.close()
     defect_counts = anomalies["defect_code"].value_counts()
-    # 新增：算出異常紀錄的最低與最高良率
     min_yield = anomalies["yield_pct"].min()
-    # 新增：最高良率
     max_yield = anomalies["yield_pct"].max()
-    # 組出提示詞，把表格和程式算好的數字都塞進去
     prompt = f"""你是半導體廠的良率工程師。
 以下是各機台的良率彙總：
 {summary.to_string(index=False)}
@@ -63,44 +112,4 @@ def build_prompt():
 3. 建議工程師先檢查什麼
 請用純文字輸出，不要使用任何 Markdown 符號（例如 ** 或 #）。
 """
-    # 把組好的提示詞交回去
     return prompt
-
-
-# 定義函式：組提示詞、問 Gemini、交回報告文字（兩個網址共用）
-def generate_report():
-    # 拿到最新的提示詞
-    prompt = build_prompt()
-    # 新增 config：temperature=0 讓 AI 每次盡量挑最穩定的說法，減少隨機變化
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=0),
-    )
-    # 把 AI 寫的報告文字交回去
-    return response.text
-
-
-# 給程式讀的網址：回傳 JSON
-@app.get("/report")
-# 定義處理 /report 的函式
-def get_report():
-    # 包成字典回傳，FastAPI 會自動轉成 JSON
-    return {"model": MODEL_NAME, "report": generate_report()}
-
-
-# 給人看的網址：回傳網頁
-@app.get("/report/view", response_class=HTMLResponse)
-# 定義處理 /report/view 的函式
-def view_report():
-    # 拿到報告，並把換行符號 \n 換成網頁的換行標籤 <br>
-    report_html = generate_report().replace("\n", "<br>")
-    # 組出一個簡單的網頁並回傳
-    return f"""<html>
-<head><meta charset="utf-8"><title>良率異常診斷報告</title></head>
-<body style="font-family: sans-serif; max-width: 800px; margin: 40px auto; line-height: 1.8;">
-<h1>半導體良率異常診斷報告</h1>
-<p>模型：{MODEL_NAME}</p>
-<p>{report_html}</p>
-</body>
-</html>"""
